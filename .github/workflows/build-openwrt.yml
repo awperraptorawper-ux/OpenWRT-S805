@@ -22,8 +22,9 @@ jobs:
     - name: Clone OpenWrt and S805 target
       working-directory: /workdir
       run: |
-        git clone --depth=1 -b openwrt-25.12 https://github.com
-        git clone --depth=1 https://github.com custom
+        GH="https://github.com"
+        git clone --depth=1 -b openwrt-25.12 "$GH/openwrt/openwrt.git"
+        git clone --depth=1 "$GH/neomikanagi/onecloud-openwrt.git" custom
         cp -a custom/target openwrt/
 
     - name: Configure

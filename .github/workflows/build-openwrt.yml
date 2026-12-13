@@ -45,17 +45,67 @@ jobs:
         make download -j8
         make -j$(nproc) || make -j1 V=s
 
-    - name: Build MXQ device tree
-      working-directory: /workdir/openwrt
-      continue-on-error: true
+    - name: Install packaging tools
       run: |
+        sudo apt-get -qq update
+        sudo apt-get -qq install u-boot-tools dosfstools e2fsprogs parted
+
+    - name: Build MXQ device tree and SD card image
+      working-directory: /workdir/openwrt
+      run: |
+        set -e
         K=$(dirname $(find build_dir/target-*/linux-amlogic*/linux-*/Makefile -maxdepth 0 | head -1))
         CC=$(find $PWD/staging_dir/toolchain-*/bin -name '*-openwrt-linux-*gcc' | head -1)
         export STAGING_DIR=$PWD/staging_dir
+
+        # 1. Compile MXQ DTB (matches HD18Q_V1.0 + IP101GR PHY 0)
         make -C "$K" ARCH=arm CROSS_COMPILE="${CC%gcc}" amlogic/meson8b-mxq.dtb
-        cp "$K/arch/arm/boot/dts/amlogic/meson8b-mxq.dtb" bin/targets/amlogic/meson8b/
+        ZIMAGE="$K/arch/arm/boot/zImage"
+        DTB="$K/arch/arm/boot/dts/amlogic/meson8b-mxq.dtb"
+        ROOTFS=$(find bin/targets/amlogic/meson8b -name '*-rootfs.tar.gz' | head -1)
+
+        # 2. Create legacy U-Boot kernel.img (zImage + appended DTB)
+        mkdir -p /workdir/sdboot
+        cat "$ZIMAGE" "$DTB" > /workdir/sdboot/zImage-dtb
+        mkimage -A arm -O linux -T kernel -C none -a 0x00208000 -e 0x00208000 \
+          -n "OpenWrt-MXQ-S805" -d /workdir/sdboot/zImage-dtb /workdir/sdboot/kernel.img
+
+        # 3. Create aml_autoscript for SD boot
+        cat << 'EOF' > /workdir/sdboot/boot.cmd
+        setenv bootargs "console=ttyS0,115200n8 no_console_suspend root=/dev/mmcblk0p2 rootfstype=ext4 rootwait rw"
+        if mmcinfo; then
+          if fatload mmc 0 ${loadaddr} kernel.img; then
+            bootm
+          fi
+        fi
+        EOF
+        mkimage -A arm -O linux -T script -C none -d /workdir/sdboot/boot.cmd /workdir/sdboot/aml_autoscript
+
+        # 4. Assemble 600MB 2-partition SD card image (FAT32 boot + ext4 rootfs)
+        IMG="bin/targets/amlogic/meson8b/openwrt-mxq-s805-sdcard.img"
+        dd if=/dev/zero of="$IMG" bs=1M count=600
+        parted -s "$IMG" mklabel msdos
+        parted -s "$IMG" mkpart primary fat32 4MiB 68MiB
+        parted -s "$IMG" mkpart primary ext4 68MiB 100%
+
+        LOOP=$(sudo losetup -f --show -P "$IMG")
+        sudo mkfs.vfat -F 32 -n BOOT "${LOOP}p1"
+        sudo mkfs.ext4 -F -L rootfs "${LOOP}p2"
+
+        mkdir -p /workdir/mnt_boot /workdir/mnt_root
+        sudo mount "${LOOP}p1" /workdir/mnt_boot
+        sudo mount "${LOOP}p2" /workdir/mnt_root
+
+        sudo cp /workdir/sdboot/kernel.img /workdir/mnt_boot/
+        sudo cp /workdir/sdboot/aml_autoscript /workdir/mnt_boot/
+        sudo tar -xzf "$ROOTFS" -C /workdir/mnt_root/
+
+        sync
+        sudo umount /workdir/mnt_boot /workdir/mnt_root
+        sudo losetup -d "$LOOP"
+        gzip -9 "$IMG"
 
     - uses: actions/upload-artifact@v4
       with:
-        name: openwrt-s805-test-${{ github.run_number }}
-        path: /workdir/openwrt/bin/targets/amlogic/meson8b
+        name: openwrt-mxq-s805-sdcard-${{ github.run_number }}
+        path: /workdir/openwrt/bin/targets/amlogic/meson8b/openwrt-mxq-s805-sdcard.img.gz

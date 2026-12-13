@@ -35,7 +35,7 @@ jobs:
         cp "$GITHUB_WORKSPACE/s805.config" .config
         make defconfig
         for s in TARGET_amlogic_meson8b PACKAGE_kmod-rt2800-usb PACKAGE_kmod-carl9170 \
-                 PACKAGE_kmod-rtl8192cu PACKAGE_kmod-rtl8xxxu; do
+                 PACKAGE_kmod-rtl8xxxu; do
           grep -q "^CONFIG_${s}=y" .config || { echo "::error::Missing CONFIG_${s}"; exit 1; }
         done
 

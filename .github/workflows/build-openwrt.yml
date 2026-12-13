@@ -1,5 +1,4 @@
 # Official OpenWrt 25.12 + third-party S805 target.
-# Stage 1: compile test. DO NOT flash the images to an MXQ box.
 name: Build OpenWrt
 
 on:
@@ -23,8 +22,8 @@ jobs:
     - name: Clone OpenWrt and S805 target
       working-directory: /workdir
       run: |
-        git clone --depth=1 -b openwrt-25.12 https://github.com/openwrt/openwrt.git
-        git clone --depth=1 https://github.com/neomikanagi/onecloud-openwrt.git custom
+        git clone --depth=1 -b openwrt-25.12 https://github.com
+        git clone --depth=1 https://github.com custom
         cp -a custom/target openwrt/
 
     - name: Configure
@@ -72,7 +71,7 @@ jobs:
 
         # 3. Create aml_autoscript for SD boot
         cat << 'EOF' > /workdir/sdboot/boot.cmd
-        setenv bootargs "console=ttyS0,115200n8 no_console_suspend root=/dev/mmcblk0p2 rootfstype=ext4 rootwait rw"
+        setenv bootargs "console=ttyAML0,115200n8 console=tty0 no_console_suspend root=/dev/mmcblk0p2 rootfstype=ext4 rootwait rw"
         if mmcinfo; then
           if fatload mmc 0 ${loadaddr} kernel.img; then
             bootm

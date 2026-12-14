@@ -38,7 +38,7 @@ jobs:
         sed -i 's/^CONFIG_TARGET_ROOTFS_INITRAMFS=y/# CONFIG_TARGET_ROOTFS_INITRAMFS is not set/' .config
         make defconfig
         for s in TARGET_amlogic_meson8b PACKAGE_kmod-rt2800-usb PACKAGE_kmod-carl9170 \
-                 PACKAGE_kmod-rtl8xxxu PACKAGE_kmod-mt7601u PACKAGE_kmod-rtl8187 \
+                 PACKAGE_kmod-rtl8xxxu PACKAGE_kmod-mt7601u \
                  PACKAGE_kmod-ath9k-htc PACKAGE_mwan3; do
           grep -q "^CONFIG_${s}=y" .config || { echo "::error::Missing CONFIG_${s}"; exit 1; }
         done

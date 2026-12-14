@@ -38,11 +38,12 @@ jobs:
         sed -i 's/^CONFIG_TARGET_ROOTFS_INITRAMFS=y/# CONFIG_TARGET_ROOTFS_INITRAMFS is not set/' .config
         make defconfig
         for s in TARGET_amlogic_meson8b PACKAGE_kmod-rt2800-usb PACKAGE_kmod-carl9170 \
-                 PACKAGE_kmod-rtl8xxxu; do
+                 PACKAGE_kmod-rtl8xxxu PACKAGE_kmod-mt7601u PACKAGE_kmod-rtl8187 \
+                 PACKAGE_kmod-ath9k-htc PACKAGE_mwan3; do
           grep -q "^CONFIG_${s}=y" .config || { echo "::error::Missing CONFIG_${s}"; exit 1; }
         done
 
-    - name: Default network (br-lan) and built-in Wi-Fi startup
+    - name: Network and Wi-Fi init
       working-directory: /workdir/openwrt
       run: |
         mkdir -p files/etc/config
@@ -66,16 +67,16 @@ jobs:
         EOF
 
         cat > files/etc/rc.local <<'EOF'
-        # Start 32.768kHz clock (pwm_e on GPIOX_10) and bind onboard RTL8188ETV (0bda:0179)
-        if [ -d /sys/class/pwm/pwmchip1 ]; then
-        	echo 0 > /sys/class/pwm/pwmchip1/export 2>/dev/null
+        for chip in /sys/class/pwm/pwmchip*; do
+        	[ -d "$chip" ] || continue
+        	echo 0 > "$chip/export" 2>/dev/null
         	sleep 1
-        	if [ -d /sys/class/pwm/pwmchip1/pwm0 ]; then
-        		echo 30518 > /sys/class/pwm/pwmchip1/pwm0/period
-        		echo 15259 > /sys/class/pwm/pwmchip1/pwm0/duty_cycle
-        		echo 1 > /sys/class/pwm/pwmchip1/pwm0/enable
+        	if [ -d "$chip/pwm0" ]; then
+        		echo 30518 > "$chip/pwm0/period" 2>/dev/null
+        		echo 15259 > "$chip/pwm0/duty_cycle" 2>/dev/null
+        		echo 1 > "$chip/pwm0/enable" 2>/dev/null
         	fi
-        fi
+        done
         modprobe rtl8xxxu 2>/dev/null
         echo "0bda 0179" > /sys/bus/usb/drivers/rtl8xxxu/new_id 2>/dev/null
         exit 0
@@ -87,7 +88,6 @@ jobs:
       run: |
         make download -j8
         make -j$(nproc) || make -j1 V=s
-
     - name: Device trees
       working-directory: /workdir/openwrt
       run: |
@@ -104,25 +104,22 @@ jobs:
         cp "$DTS" "$D/meson8b-hd18q.dts"
         cat >> "$D/meson8b-hd18q.dts" <<'EOF'
 
-        /* HD18Q (Amlogic m201 reference design): IP101GR Ethernet PHY on RMII */
         &ethmac {
         	status = "okay";
         	phy-mode = "rmii";
         };
 
-        /* Enable 32.768kHz clock output on GPIOX_10 for onboard Wi-Fi */
         &pwm_ef {
         	status = "okay";
         	pinctrl-0 = <&pwm_e_pins>;
         	pinctrl-names = "default";
         };
 
-        /* Wi-Fi module power pins taken from the vendor device tree */
         &gpio_ao {
         	wifi-power-1 {
         		gpio-hog;
         		gpios = <GPIOAO_6 GPIO_ACTIVE_HIGH>;
-        		output-high;
+        		output-low;
         		line-name = "wifi-power-1";
         	};
         };
@@ -138,8 +135,14 @@ jobs:
 
         &usb0_phy { status = "okay"; };
         &usb1_phy { status = "okay"; };
-        &usb0 { status = "okay"; };
-        &usb1 { status = "okay"; };
+        &usb0 {
+        	status = "okay";
+        	dr_mode = "host";
+        };
+        &usb1 {
+        	status = "okay";
+        	dr_mode = "host";
+        };
         EOF
         if make -C "$K" ARCH=arm CROSS_COMPILE="${CC%gcc}" "${REL:+$REL/}meson8b-hd18q.dtb"; then
           cp "$D/meson8b-hd18q.dtb" $OUT/meson8b-hd18q.dtb
@@ -161,7 +164,6 @@ jobs:
         ZPLAIN=$(find build_dir/target-*/linux-amlogic* -maxdepth 1 -type f -name 'zImage' | head -1)
         [ -n "$ZPLAIN" ] || { [ -f "$K/arch/arm/boot/zImage" ] && ZPLAIN="$K/arch/arm/boot/zImage"; }
         if [ -z "$ZPLAIN" ]; then
-          echo "No ready-made zImage found; building one from the kernel tree" | tee -a $R
           export STAGING_DIR=$PWD/staging_dir
           make -C "$K" ARCH=arm CROSS_COMPILE="$CROSS" -j$(nproc) zImage
           ZPLAIN="$K/arch/arm/boot/zImage"
@@ -175,55 +177,50 @@ jobs:
         set -e
         OUT=/workdir/out
         . $OUT/env.txt
+        ROOTFS=$(find bin/targets/amlogic/meson8b -name '*rootfs.tar.gz' | head -1)
         mk_uimage() { mkimage -A arm -O linux -T kernel -C none -a 0x00208000 -e 0x00208000 -n OpenWrt -d "$1" "$2" >/dev/null; }
         cat > $OUT/mkbootimg.py <<'EOF'
         #!/usr/bin/env python3
-        """Pack an Android boot image (v0) in the layout the S805 box's U-Boot expects."""
         import struct, sys, hashlib
-
-        def pad(b, page):
-            return b + b"\0" * ((-len(b)) % page)
-
+        def pad(b, page): return b + b"\0" * ((-len(b)) % page)
         def main(kernel, ramdisk, second, out):
-            k = open(kernel, "rb").read()
-            r = open(ramdisk, "rb").read()
-            s = open(second, "rb").read()
+            k, r, s = open(kernel, "rb").read(), open(ramdisk, "rb").read(), open(second, "rb").read()
             page = 2048
             sha = hashlib.sha1()
             for blob in (k, r, s):
-                sha.update(blob)
-                sha.update(struct.pack("<I", len(blob)))
-            ident = sha.digest().ljust(32, b"\0")
-            hdr = struct.pack(
-                "<8s10I16s512s32s1024s",
-                b"ANDROID!",
-                len(k), 0x10008000,
-                len(r), 0x11000000,
-                len(s), 0x10F00000,
-                0x10000100, page, 0, 0,
-                b"", b"", ident, b"",
-            )
+                sha.update(blob); sha.update(struct.pack("<I", len(blob)))
+            hdr = struct.pack("<8s10I16s512s32s1024s", b"ANDROID!", len(k), 0x10008000, len(r), 0x11000000, len(s), 0x10F00000, 0x10000100, page, 0, 0, b"", b"", sha.digest().ljust(32, b"\0"), b"")
             with open(out, "wb") as f:
-                f.write(pad(hdr, page))
-                f.write(pad(k, page))
-                f.write(pad(r, page))
-                f.write(pad(s, page))
-
-        if __name__ == "__main__":
-            if len(sys.argv) != 5:
-                sys.exit("usage: mkbootimg.py kernel ramdisk second out")
-            main(*sys.argv[1:])
+                f.write(pad(hdr, page)); f.write(pad(k, page)); f.write(pad(r, page)); f.write(pad(s, page))
+        if __name__ == "__main__": main(*sys.argv[1:])
         EOF
 
-        # Variant 1: Android boot image with empty dummy ramdisk so kernel mounts /dev/mmcblk0p2 persistently!
-        echo x | cpio -o -H newc 2>/dev/null | gzip -9n > $OUT/ramdisk.gz
+        rm -rf $OUT/rd $OUT/full_rd
+        mkdir -p $OUT/full_rd $OUT/rd/bin $OUT/rd/dev $OUT/rd/proc $OUT/rd/sys $OUT/rd/mnt/root
+        tar -xzf "$ROOTFS" -C $OUT/full_rd
+        cp -a $OUT/full_rd/bin/busybox $OUT/rd/bin/
+        cp -a $OUT/full_rd/lib $OUT/rd/
+        for cmd in sh mount umount sleep mkdir switch_root dmesg; do ln -s busybox $OUT/rd/bin/$cmd; done
+        cat > $OUT/rd/init <<'EOF'
+        #!/bin/sh
+        mount -t proc none /proc
+        mount -t sysfs none /sys
+        mount -t devtmpfs none /dev
+        for i in 1 2 3 4 5 6 7 8 9 10; do [ -b /dev/mmcblk0p2 ] && break; sleep 1; done
+        if mount -t ext4 -o rw,noatime /dev/mmcblk0p2 /mnt/root; then
+          umount /proc /sys /dev
+          exec switch_root /mnt/root /sbin/init
+        fi
+        exec /bin/sh
+        EOF
+        chmod +x $OUT/rd/init
+        (cd $OUT/rd && find . | cpio -o -H newc -R 0:0 2>/dev/null) | gzip -9n > $OUT/ramdisk.gz
+        rm -rf $OUT/rd $OUT/full_rd
+
         mk_uimage "$ZPLAIN" $OUT/uImage-persistent
         python3 $OUT/mkbootimg.py $OUT/uImage-persistent $OUT/ramdisk.gz $OUT/meson8b-hd18q.dtb $OUT/kernel-android.img
-
-        # Variant 2: plain uImage with the device tree appended, root on the SD card's ext4 partition
         cat "$ZPLAIN" $OUT/meson8b-hd18q.dtb > $OUT/zImage-dtb
         mk_uimage $OUT/zImage-dtb $OUT/kernel-legacy.img
-        ls -l $OUT | tee -a $OUT/build-info.txt
 
     - name: Make SD card image
       working-directory: /workdir/openwrt
@@ -251,7 +248,6 @@ jobs:
         sudo losetup -d $LOOP
         gzip -9 $IMG
         rm -f $OUT/uImage-persistent $OUT/zImage-dtb $OUT/ramdisk.gz
-        ls -l $OUT
 
     - uses: actions/upload-artifact@v4
       if: always()

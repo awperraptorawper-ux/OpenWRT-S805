@@ -1,4 +1,4 @@
-# Official OpenWrt 25.12 + third-party S805 target, packed for the HD18Q box (SD card boot).
+# Official OpenWrt 25.12 + third-party S805 target, packed for the HD18Q box (Persistent SD boot).
 # Writes only to the SD card image. It never touches the box's internal NAND.
 name: Build OpenWrt
 
@@ -23,8 +23,9 @@ jobs:
     - name: Clone OpenWrt and S805 target
       working-directory: /workdir
       run: |
-        git clone --depth=1 -b openwrt-25.12 https://github.com/openwrt/openwrt.git
-        git clone --depth=1 https://github.com/neomikanagi/onecloud-openwrt.git custom
+        GH="https://github.com"
+        git clone --depth=1 -b openwrt-25.12 "$GH/openwrt/openwrt.git"
+        git clone --depth=1 "$GH/neomikanagi/onecloud-openwrt.git" custom
         cp -a custom/target openwrt/
 
     - name: Configure
@@ -34,15 +35,14 @@ jobs:
         ./scripts/feeds install -a
         cp "$GITHUB_WORKSPACE/s805.config" .config
         make defconfig
-        grep -E "rtl8xxxu|rt2800|carl9170|dwc2|usb-storage|INITRAMFS|CMDLINE" .config || true
+        sed -i 's/^CONFIG_TARGET_ROOTFS_INITRAMFS=y/# CONFIG_TARGET_ROOTFS_INITRAMFS is not set/' .config
+        make defconfig
         for s in TARGET_amlogic_meson8b PACKAGE_kmod-rt2800-usb PACKAGE_kmod-carl9170 \
                  PACKAGE_kmod-rtl8xxxu; do
           grep -q "^CONFIG_${s}=y" .config || { echo "::error::Missing CONFIG_${s}"; exit 1; }
         done
-        grep -q "^CONFIG_TARGET_ROOTFS_INITRAMFS=y" .config || \
-          echo "::warning::INITRAMFS option was dropped by defconfig"
 
-    - name: Default network config (eth0 = LAN, 192.168.1.1)
+    - name: Default network (br-lan) and built-in Wi-Fi startup
       working-directory: /workdir/openwrt
       run: |
         mkdir -p files/etc/config
@@ -53,12 +53,34 @@ jobs:
         	option ipaddr '127.0.0.1'
         	option netmask '255.0.0.0'
 
+        config device
+        	option name 'br-lan'
+        	option type 'bridge'
+        	list ports 'eth0'
+
         config interface 'lan'
-        	option device 'eth0'
+        	option device 'br-lan'
         	option proto 'static'
         	option ipaddr '192.168.1.1'
         	option netmask '255.255.255.0'
         EOF
+
+        cat > files/etc/rc.local <<'EOF'
+        # Start 32.768kHz clock (pwm_e on GPIOX_10) and bind onboard RTL8188ETV (0bda:0179)
+        if [ -d /sys/class/pwm/pwmchip1 ]; then
+        	echo 0 > /sys/class/pwm/pwmchip1/export 2>/dev/null
+        	sleep 1
+        	if [ -d /sys/class/pwm/pwmchip1/pwm0 ]; then
+        		echo 30518 > /sys/class/pwm/pwmchip1/pwm0/period
+        		echo 15259 > /sys/class/pwm/pwmchip1/pwm0/duty_cycle
+        		echo 1 > /sys/class/pwm/pwmchip1/pwm0/enable
+        	fi
+        fi
+        modprobe rtl8xxxu 2>/dev/null
+        echo "0bda 0179" > /sys/bus/usb/drivers/rtl8xxxu/new_id 2>/dev/null
+        exit 0
+        EOF
+        chmod +x files/etc/rc.local
 
     - name: Build
       working-directory: /workdir/openwrt
@@ -86,6 +108,13 @@ jobs:
         &ethmac {
         	status = "okay";
         	phy-mode = "rmii";
+        };
+
+        /* Enable 32.768kHz clock output on GPIOX_10 for onboard Wi-Fi */
+        &pwm_ef {
+        	status = "okay";
+        	pinctrl-0 = <&pwm_e_pins>;
+        	pinctrl-names = "default";
         };
 
         /* Wi-Fi module power pins taken from the vendor device tree */
@@ -127,23 +156,18 @@ jobs:
         R=$OUT/build-info.txt
         {
           echo "== bin/targets"; ls -l bin/targets/amlogic/meson8b
-          echo "== big files in kernel build dir"
-          find build_dir/target-*/linux-amlogic* -maxdepth 2 -type f -size +1M | xargs ls -l
           echo "== boot dir of kernel tree"; ls -l "$K/arch/arm/boot" || true
-          echo "== kernel config"
-          grep -E "ARM_APPENDED_DTB|ARM_ATAG_DTB_COMPAT|BLK_DEV_INITRD|INITRAMFS_SOURCE|MMC_MESON|EXT4_FS=|MESON_SERIAL|STMMAC|DWMAC_MESON|CMDLINE|RTL8XXXU|USB_DWC2|PHY_MESON8B" "$K/.config" || true
         } > $R 2>&1
-        ZINIT=$(find build_dir/target-*/linux-amlogic* -maxdepth 1 -type f -name 'zImage-initramfs' | head -1)
         ZPLAIN=$(find build_dir/target-*/linux-amlogic* -maxdepth 1 -type f -name 'zImage' | head -1)
         [ -n "$ZPLAIN" ] || { [ -f "$K/arch/arm/boot/zImage" ] && ZPLAIN="$K/arch/arm/boot/zImage"; }
-        if [ -z "$ZPLAIN" ] && [ -z "$ZINIT" ]; then
+        if [ -z "$ZPLAIN" ]; then
           echo "No ready-made zImage found; building one from the kernel tree" | tee -a $R
           export STAGING_DIR=$PWD/staging_dir
           make -C "$K" ARCH=arm CROSS_COMPILE="$CROSS" -j$(nproc) zImage
           ZPLAIN="$K/arch/arm/boot/zImage"
         fi
-        echo "ZINIT=$ZINIT" | tee -a $R; echo "ZPLAIN=$ZPLAIN" | tee -a $R
-        echo "ZINIT=$ZINIT" >> $OUT/env.txt; echo "ZPLAIN=$ZPLAIN" >> $OUT/env.txt
+        echo "ZPLAIN=$ZPLAIN" | tee -a $R
+        echo "ZPLAIN=$ZPLAIN" >> $OUT/env.txt
 
     - name: Pack boot images
       working-directory: /workdir/openwrt
@@ -151,8 +175,6 @@ jobs:
         set -e
         OUT=/workdir/out
         . $OUT/env.txt
-        ROOTFS=$(find bin/targets/amlogic/meson8b -name '*rootfs.tar.gz' | head -1)
-        echo "ROOTFS=$ROOTFS" | tee -a $OUT/build-info.txt
         mk_uimage() { mkimage -A arm -O linux -T kernel -C none -a 0x00208000 -e 0x00208000 -n OpenWrt -d "$1" "$2" >/dev/null; }
         cat > $OUT/mkbootimg.py <<'EOF'
         #!/usr/bin/env python3
@@ -193,23 +215,10 @@ jobs:
             main(*sys.argv[1:])
         EOF
 
-        # Variant 1: Android boot image like LibreELEC's, runs from RAM (initramfs)
-        if [ -n "$ZINIT" ]; then
-          KI="$ZINIT"
-          echo x | cpio -o -H newc 2>/dev/null | gzip -9n > $OUT/ramdisk.gz
-        else
-          KI="$ZPLAIN"
-          rm -rf $OUT/rd; mkdir -p $OUT/rd
-          sudo tar -xzf "$ROOTFS" -C $OUT/rd
-          [ -e $OUT/rd/init ] || sudo ln -s sbin/init $OUT/rd/init
-          sudo mkdir -p $OUT/rd/dev
-          [ -e $OUT/rd/dev/console ] || sudo mknod -m 600 $OUT/rd/dev/console c 5 1
-          (cd $OUT/rd && sudo find . | sudo cpio -o -H newc -R 0:0 2>/dev/null) | gzip -9n > $OUT/ramdisk.gz
-          sudo rm -rf $OUT/rd
-        fi
-        ls -l "$KI" | tee -a $OUT/build-info.txt
-        mk_uimage "$KI" $OUT/uImage-ram
-        python3 $OUT/mkbootimg.py $OUT/uImage-ram $OUT/ramdisk.gz $OUT/meson8b-hd18q.dtb $OUT/kernel-android.img
+        # Variant 1: Android boot image with empty dummy ramdisk so kernel mounts /dev/mmcblk0p2 persistently!
+        echo x | cpio -o -H newc 2>/dev/null | gzip -9n > $OUT/ramdisk.gz
+        mk_uimage "$ZPLAIN" $OUT/uImage-persistent
+        python3 $OUT/mkbootimg.py $OUT/uImage-persistent $OUT/ramdisk.gz $OUT/meson8b-hd18q.dtb $OUT/kernel-android.img
 
         # Variant 2: plain uImage with the device tree appended, root on the SD card's ext4 partition
         cat "$ZPLAIN" $OUT/meson8b-hd18q.dtb > $OUT/zImage-dtb
@@ -241,7 +250,7 @@ jobs:
         sudo umount /workdir/mnt_boot /workdir/mnt_root
         sudo losetup -d $LOOP
         gzip -9 $IMG
-        rm -f $OUT/uImage-ram $OUT/zImage-dtb $OUT/ramdisk.gz
+        rm -f $OUT/uImage-persistent $OUT/zImage-dtb $OUT/ramdisk.gz
         ls -l $OUT
 
     - uses: actions/upload-artifact@v4

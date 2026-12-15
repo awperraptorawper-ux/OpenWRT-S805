@@ -1,0 +1,269 @@
+# Official OpenWrt 25.12 + third-party S805 target, packed for the HD18Q box (SD card boot).
+# Writes only to the SD card image. It never touches the box's internal NAND.
+name: Build OpenWrt
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install build tools
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+        sudo apt-get -qq update
+        sudo apt-get -qq install build-essential clang flex bison g++ gawk gcc-multilib \
+          g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools rsync \
+          swig unzip zlib1g-dev file wget u-boot-tools dosfstools e2fsprogs parted cpio
+        sudo mkdir -p /workdir /workdir/out && sudo chown $USER /workdir /workdir/out
+
+    - name: Clone OpenWrt and S805 target
+      working-directory: /workdir
+      run: |
+        git clone --depth=1 -b openwrt-25.12 https://github.com/openwrt/openwrt.git
+        git clone --depth=1 https://github.com/neomikanagi/onecloud-openwrt.git custom
+        cp -a custom/target openwrt/
+
+    - name: Configure
+      working-directory: /workdir/openwrt
+      run: |
+        ./scripts/feeds update -a
+        ./scripts/feeds install -a
+        cp "$GITHUB_WORKSPACE/s805.config" .config
+        make defconfig
+        grep -E "rtl8xxxu|rt2800|carl9170|dwc2|usb-storage|INITRAMFS|vfat|resize2fs|parted" .config || true
+        for s in TARGET_amlogic_meson8b PACKAGE_kmod-rt2800-usb PACKAGE_kmod-carl9170 \
+                 PACKAGE_kmod-rtl8xxxu; do
+          grep -q "^CONFIG_${s}=y" .config || { echo "::error::Missing CONFIG_${s}"; exit 1; }
+        done
+        grep -q "^CONFIG_TARGET_ROOTFS_INITRAMFS=y" .config || \
+          echo "::warning::INITRAMFS option was dropped by defconfig"
+
+    - name: Default files (network, debug snapshot)
+      working-directory: /workdir/openwrt
+      run: |
+        mkdir -p files/etc/config
+        cat > files/etc/config/network <<'EOF'
+        config interface 'loopback'
+        	option device 'lo'
+        	option proto 'static'
+        	option ipaddr '127.0.0.1'
+        	option netmask '255.0.0.0'
+
+        config interface 'lan'
+        	option device 'eth0'
+        	option proto 'static'
+        	option ipaddr '192.168.1.1'
+        	option netmask '255.255.255.0'
+        EOF
+        # After every boot, save a hardware report on the SD card's FAT partition,
+        # so it can be read on a PC (file: openwrt-debug.txt)
+        cat > files/etc/rc.local <<'EOF'
+        # Put your custom commands here that should be executed once
+        # the system init finished. By default this file does nothing.
+        ( sleep 45
+          mkdir -p /tmp/bootp
+          if mount -t vfat /dev/mmcblk0p1 /tmp/bootp 2>/dev/null; then
+            {
+              echo "== date"; date
+              echo "== lsusb"; lsusb
+              echo "== wifi"; ls /sys/class/ieee80211 2>&1; iw dev 2>&1
+              echo "== dmesg (usb, wifi, mmc, ethernet)"
+              dmesg | grep -i -E "usb|rtl|8188|wlan|firmware|cfg80211|mmc|eth0|stmmac"
+              echo "== lsmod"; lsmod
+              echo "== mounts"; mount | grep -E " / |mmcblk"
+            } > /tmp/bootp/openwrt-debug.txt 2>&1
+            sync
+            umount /tmp/bootp
+          fi ) &
+        exit 0
+        EOF
+        chmod 755 files/etc/rc.local
+
+    - name: Build
+      working-directory: /workdir/openwrt
+      run: |
+        make download -j8
+        make -j$(nproc) || make -j1 V=s
+
+    - name: Device trees
+      working-directory: /workdir/openwrt
+      run: |
+        K=$(dirname $(find build_dir/target-*/linux-amlogic*/linux-*/Makefile -maxdepth 0 | head -1))
+        CC=$(find $PWD/staging_dir/toolchain-*/bin -name '*-openwrt-linux-*gcc' | head -1)
+        export STAGING_DIR=$PWD/staging_dir
+        OUT=/workdir/out
+        { echo "K=$K"; echo "CROSS=${CC%gcc}"; } > $OUT/env.txt
+        DTS=$(find "$K/arch/arm/boot/dts" -name meson8b-mxq.dts | head -1)
+        D=$(dirname "$DTS")
+        REL=${D#$K/arch/arm/boot/dts}; REL=${REL#/}
+        TGT="${REL:+$REL/}"
+        make -C "$K" ARCH=arm CROSS_COMPILE="${CC%gcc}" "${TGT}meson8b-mxq.dtb"
+        cp "$D/meson8b-mxq.dtb" $OUT/meson8b-mxq.dtb
+
+        # Part 1: Wi-Fi module power pins (from the vendor device tree)
+        cat > $OUT/part-wifi.dtsi <<'EOF'
+
+        &gpio_ao {
+        	wifi-power-1 {
+        		gpio-hog;
+        		gpios = <GPIOAO_6 GPIO_ACTIVE_HIGH>;
+        		output-high;
+        		line-name = "wifi-power-1";
+        	};
+        };
+
+        &gpio {
+        	wifi-power-2 {
+        		gpio-hog;
+        		gpios = <GPIOX_11 GPIO_ACTIVE_HIGH>;
+        		output-high;
+        		line-name = "wifi-power-2";
+        	};
+        };
+        EOF
+        # Part 2: SD slot: do not depend on the card-detect pin (needed to boot from the card)
+        cat > $OUT/part-sd.dtsi <<'EOF'
+
+        &sdio {
+        	slot@1 {
+        		/delete-property/ cd-gpios;
+        		broken-cd;
+        	};
+        };
+        EOF
+        try_dts() {  # $1 = label, rest = parts to append
+          L=$1; shift
+          cp "$DTS" "$D/meson8b-hd18q.dts"
+          for p in "$@"; do cat $OUT/$p >> "$D/meson8b-hd18q.dts"; done
+          make -C "$K" ARCH=arm CROSS_COMPILE="${CC%gcc}" "${TGT}meson8b-hd18q.dtb" && \
+            { cp "$D/meson8b-hd18q.dtb" $OUT/meson8b-hd18q.dtb; echo "DTB variant: $L" | tee -a $OUT/build-info.txt; return 0; }
+          return 1
+        }
+        try_dts "wifi-power + sd" part-wifi.dtsi part-sd.dtsi \
+          || try_dts "wifi-power only" part-wifi.dtsi \
+          || { echo "::warning::HD18Q overrides failed; using the stock MXQ tree"; \
+               cp $OUT/meson8b-mxq.dtb $OUT/meson8b-hd18q.dtb; echo "DTB variant: stock mxq" >> $OUT/build-info.txt; }
+
+    - name: Kernels (RAM test kernel and SD-card root kernel)
+      working-directory: /workdir/openwrt
+      run: |
+        set -e
+        OUT=/workdir/out
+        . $OUT/env.txt
+        export STAGING_DIR=$PWD/staging_dir
+        R=$OUT/build-info.txt
+        {
+          echo "== bin/targets"; ls -l bin/targets/amlogic/meson8b
+          echo "== wifi packages built"; ls bin/targets/amlogic/meson8b/packages | grep -i -E "rtl|8188|rt2800|carl9170|usb" || true
+          echo "== rtl8xxxu module and device IDs"
+          KO=$(find build_dir/target-*/linux-amlogic* -name rtl8xxxu.ko | head -1)
+          echo "rtl8xxxu.ko: ${KO:-NOT FOUND}"
+          if [ -n "$KO" ]; then
+            for id in 0179 8179; do printf "  alias 0bda:$id found %s time(s)\n" "$(grep -a -c "v0BDAp$id" "$KO")"; done
+          fi
+          echo "== firmware"; find staging_dir build_dir -name 'rtl8188eufw.bin' 2>/dev/null | head -3
+        } >> $R 2>&1
+        # Kernel 1: as left by the build (rootfs inside the kernel, runs from RAM)
+        make -C "$K" ARCH=arm CROSS_COMPILE="$CROSS" -j$(nproc) zImage
+        cp "$K/arch/arm/boot/zImage" $OUT/zImage-ram
+        # Kernel 2: no initramfs, root on the SD card's ext4 partition (settings are kept)
+        CMD="console=ttyAML0,115200n8 root=/dev/mmcblk0p2 rootfstype=ext4 rootwait rw"
+        "$K/scripts/config" --file "$K/.config" --set-str INITRAMFS_SOURCE "" \
+          --set-str CMDLINE "$CMD" --disable CMDLINE_FROM_BOOTLOADER --disable CMDLINE_EXTEND \
+          --enable CMDLINE_FORCE
+        make -C "$K" ARCH=arm CROSS_COMPILE="$CROSS" olddefconfig
+        { echo "== SD kernel config"; grep -E "INITRAMFS_SOURCE|CMDLINE|BLK_DEV_INITRD|EXT4_FS=|MMC_MESON_MX_SDIO" "$K/.config"; } >> $R
+        make -C "$K" ARCH=arm CROSS_COMPILE="$CROSS" -j$(nproc) zImage
+        cp "$K/arch/arm/boot/zImage" $OUT/zImage-sd
+        ls -l $OUT/zImage-ram $OUT/zImage-sd | tee -a $R
+
+    - name: Pack boot images
+      working-directory: /workdir/openwrt
+      run: |
+        set -e
+        OUT=/workdir/out
+        mk_uimage() { mkimage -A arm -O linux -T kernel -C none -a 0x00208000 -e 0x00208000 -n OpenWrt -d "$1" "$2" >/dev/null; }
+        cat > $OUT/mkbootimg.py <<'EOF'
+        #!/usr/bin/env python3
+        """Pack an Android boot image (v0) in the layout the S805 box's U-Boot expects."""
+        import struct, sys, hashlib
+
+        def pad(b, page):
+            return b + b"\0" * ((-len(b)) % page)
+
+        def main(kernel, ramdisk, second, out):
+            k = open(kernel, "rb").read()
+            r = open(ramdisk, "rb").read()
+            s = open(second, "rb").read()
+            page = 2048
+            sha = hashlib.sha1()
+            for blob in (k, r, s):
+                sha.update(blob)
+                sha.update(struct.pack("<I", len(blob)))
+            ident = sha.digest().ljust(32, b"\0")
+            hdr = struct.pack(
+                "<8s10I16s512s32s1024s",
+                b"ANDROID!",
+                len(k), 0x10008000,
+                len(r), 0x11000000,
+                len(s), 0x10F00000,
+                0x10000100, page, 0, 0,
+                b"", b"", ident, b"",
+            )
+            with open(out, "wb") as f:
+                f.write(pad(hdr, page))
+                f.write(pad(k, page))
+                f.write(pad(r, page))
+                f.write(pad(s, page))
+
+        if __name__ == "__main__":
+            if len(sys.argv) != 5:
+                sys.exit("usage: mkbootimg.py kernel ramdisk second out")
+            main(*sys.argv[1:])
+        EOF
+        echo x | cpio -o -H newc 2>/dev/null | gzip -9n > $OUT/ramdisk.gz
+        for v in ram sd; do
+          mk_uimage $OUT/zImage-$v $OUT/uImage-$v
+          python3 $OUT/mkbootimg.py $OUT/uImage-$v $OUT/ramdisk.gz $OUT/meson8b-hd18q.dtb $OUT/kernel-$v.img
+        done
+        ls -l $OUT | tee -a $OUT/build-info.txt
+
+    - name: Make SD card image
+      working-directory: /workdir/openwrt
+      run: |
+        set -e
+        OUT=/workdir/out
+        ROOTFS=$(find bin/targets/amlogic/meson8b -name '*rootfs.tar.gz' | head -1)
+        IMG=$OUT/s805-hd18q-sd.img
+        truncate -s 1024M $IMG
+        parted -s $IMG mklabel msdos
+        parted -s $IMG mkpart primary fat32 4MiB 132MiB
+        parted -s $IMG mkpart primary ext4 132MiB 100%
+        LOOP=$(sudo losetup -f --show -P $IMG)
+        sudo mkfs.vfat -F 32 -s 4 -n BOOT ${LOOP}p1
+        sudo mkfs.ext4 -q -F -L rootfs ${LOOP}p2
+        mkdir -p /workdir/mnt_boot /workdir/mnt_root
+        sudo mount ${LOOP}p1 /workdir/mnt_boot
+        sudo mount ${LOOP}p2 /workdir/mnt_root
+        sudo cp $OUT/kernel-sd.img /workdir/mnt_boot/kernel.img
+        sudo cp $OUT/kernel-sd.img $OUT/kernel-ram.img /workdir/mnt_boot/
+        sudo cp $OUT/meson8b-hd18q.dtb $OUT/meson8b-mxq.dtb /workdir/mnt_boot/
+        sudo tar -xzf "$ROOTFS" -C /workdir/mnt_root/
+        sync
+        sudo umount /workdir/mnt_boot /workdir/mnt_root
+        sudo losetup -d $LOOP
+        gzip -9 $IMG
+        rm -f $OUT/uImage-* $OUT/zImage-* $OUT/ramdisk.gz $OUT/part-*.dtsi
+        ls -l $OUT
+
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: openwrt-s805-hd18q-${{ github.run_number }}
+        path: |
+          /workdir/out/
+          !/workdir/out/*.py
